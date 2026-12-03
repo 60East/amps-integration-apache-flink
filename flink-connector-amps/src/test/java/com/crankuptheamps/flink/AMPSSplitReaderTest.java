@@ -32,6 +32,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import com.crankuptheamps.client.Client;
 import com.crankuptheamps.client.HAClient;
@@ -209,36 +210,23 @@ public class AMPSSplitReaderTest {
     private static class DummyAMPSSplitReader extends AMPSSplitReader {
         
         public DummyAMPSSplitReader(String topic, int bufferSize) {
-            super(
-                new AMPSSourceReaderContext(),
-                TestConstants.URI,
-                topic,
-                topic + "-sub",
-                null,   // filter
-                null,   // options
-                null,   // bookmark store function
-                null,   // server chooser
-                null,   // bookmark
-                AMPSQueueSemantics.NONE,
-                10,     // ack batch size
-                0,      // ack timeout
-                0,      // topn
-                DeliveryGuarantee.NONE,
-                "subscribe",
-                null,       // exception listener
-                bufferSize, // internal buffer size
-                10,         // batch size
-                null,       // order by
-                null,       // reconnect delay strategy
-                0,          // heartbeat
-                new HAClient(),
-                0,      // skipn
-                0,      // maxbacklog
-                false,  // use suffix
-                0,      // sleep millis after block
-                new HashSet<>(),
-                null    // init callback
-            );
+            super(new AMPSSourceReaderContext(), connectedClient(topic), topic, null, null, null,
+                AMPSQueueSemantics.NONE, 0, "subscribe", bufferSize, 10, null, 0, 0, 0,
+                new HashSet<>(), new AtomicInteger());
+        }
+
+        private static HAClient connectedClient(String topic) {
+            HAClient client = new HAClient(topic + "-sub");
+            com.crankuptheamps.client.DefaultServerChooser chooser = new com.crankuptheamps.client.DefaultServerChooser();
+            chooser.add(TestConstants.URI);
+            client.setServerChooser(chooser);
+            try { client.connectAndLogon(); } catch (Exception e) { throw new RuntimeException(e); }
+            return client;
+        }
+
+        @Override
+        public void close() throws Exception {
+            try { super.close(); } finally { client.close(); client.getBookmarkStore().close(); }
         }
 
         public void addMessage(AMPSMessage message) {

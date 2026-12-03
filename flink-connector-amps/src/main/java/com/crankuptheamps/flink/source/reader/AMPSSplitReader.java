@@ -25,7 +25,6 @@
 
 package com.crankuptheamps.flink.source.reader;
 
-import java.beans.ExceptionListener;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -36,39 +35,25 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.atomic.AtomicInteger;
 
-import com.crankuptheamps.client.BookmarkStore;
+import com.crankuptheamps.client.DefaultBookmarkStore;
 import com.crankuptheamps.client.Command;
 import com.crankuptheamps.client.CommandId;
-import com.crankuptheamps.client.ConnectionStateListener;
-import com.crankuptheamps.client.DefaultBookmarkStore;
-import com.crankuptheamps.client.DefaultServerChooser;
 import com.crankuptheamps.client.HAClient;
-import com.crankuptheamps.client.LoggedBookmarkStore;
-import com.crankuptheamps.client.MemoryBookmarkStore;
 import com.crankuptheamps.client.Message;
 import com.crankuptheamps.client.MessageHandler;
-import com.crankuptheamps.client.ReconnectDelayStrategy;
-import com.crankuptheamps.client.ServerChooser;
 import com.crankuptheamps.client.exception.AMPSException;
 import com.crankuptheamps.client.exception.DisconnectedException;
 import com.crankuptheamps.client.fields.Field;
 import com.crankuptheamps.client.fields.StringField;
-import com.crankuptheamps.flink.source.checkpointing.AMPSFlinkRP;
-import com.crankuptheamps.flink.source.checkpointing.AMPSFlinkRPA;
-import com.crankuptheamps.flink.source.checkpointing.AMPSFlinkRPF;
-import com.crankuptheamps.flink.source.metrics.SourceMetrics;
 import com.crankuptheamps.flink.source.split.AMPSSplit;
 import com.crankuptheamps.flink.util.AMPSMessage;
 import com.crankuptheamps.flink.util.AMPSQueueSemantics;
 import com.crankuptheamps.flink.util.AMPSSourceHeaderKeys;
-import com.crankuptheamps.flink.util.ClientNamePool;
-import com.crankuptheamps.flink.util.function.BookmarkStoreFunction;
-import com.crankuptheamps.flink.util.function.ConnectorInitializer;
 
 import org.apache.flink.annotation.Internal;
 import org.apache.flink.api.connector.source.SourceReaderContext;
-import org.apache.flink.connector.base.DeliveryGuarantee;
 import org.apache.flink.connector.base.source.reader.RecordsBySplits;
 import org.apache.flink.connector.base.source.reader.RecordsWithSplitIds;
 import org.apache.flink.connector.base.source.reader.splitreader.SplitReader;
@@ -87,71 +72,43 @@ import org.slf4j.LoggerFactory;
 public class AMPSSplitReader implements SplitReader<AMPSMessage, AMPSSplit> {
     
     private static final Logger LOGGER = LoggerFactory.getLogger(AMPSSplitReader.class);
-    /** Map of client names to use. */
-    private static final Map<String, ClientNamePool> clientNames = new HashMap<>();
  
     /** The context for the source reader. */
     protected final SourceReaderContext context;
-    /** The connection URI for the AMPS server. */
-    protected final String uri;
     /** The AMPS topic to subscribe to. */
     protected final String topic;
-    /** The original client name without the suffix. */
-    protected final String originalName;
     /** The name to identify this client in AMPS. */
     protected final String clientName;
     /** The content filter for the command. */
     protected final String contentFilter;
     /** Additional options for the subscription command. */
     protected final String options;
-    /** The bookmark store for durable subscriptions. */
-    protected final BookmarkStore bookmarkStore;
-    /** The server chooser for advanced HA. */
-    protected final ServerChooser serverChooser;
     /** The starting bookmark for the subscription. */
     protected final String bookmark;
     /** Holds the semantics of the message queue from AMPS. */
     protected final AMPSQueueSemantics queueSemantics;
-    /** The ack batch size of messages. */
-    protected final int ackBatchSize;
-    /** The ack timeout for messages. */
-    protected final int ackTimeout;
     /** The AMPS High-Availability client instance. */
     protected final HAClient client;
     /** The maximum number of messages from a command that the client should read. */
     protected final int topN;
-    /** The delivery guarantee for this reader. */
-    protected final DeliveryGuarantee deliveryGuarantee;
     /** The command to use. */
     protected final String subscribeCommand;
-    /** The exception listener that will communicate the absorbed exceptions. */
-    protected final ExceptionListener exceptionListener;
     /** The buffer size used for messages. */
     protected final int internalBufferSize;
     /** The batch size the SourceReader will use. */
     protected final int batchSize;
     /** The string for how SOW results will be ordered. */
     protected final String orderBy;
-    /** The reconnect delay strategy client will use. */
-    protected final ReconnectDelayStrategy reconnectDelayStrategy;
-    /** The interval seconds for the heartbeat. */
-    protected final int heartbeat;
     /** The amount of messages to skip. */
     protected final int skipN;
     /** The max backlog if subscribed to a queue. */
     protected final int maxBacklog;
     /** A queue to store the received messages. */
     protected final BlockingQueue<AMPSMessage> messages;
-    /** The list that contains information about this reader's commands. */
-    protected final List<ReaderCommand> commands = new ArrayList<>();
-    /** Used to help recover a bookmark sub when the given bookmark store is null. */
-    protected final AMPSFlinkRPA recoveryPointAdapter = new AMPSFlinkRPA();
+    /** The map that contains information about this reader's commands. */
+    protected final Map<Integer, ReaderCommand> commands = new HashMap<>();
     /** Flag for if the timestamp option from {@link Message.Options} is included in the options. */
     protected final boolean includeTimestamps;
-    /** Counter for connects. */
-    protected final Counter connects;
-    /** Counter for disconnects. */
-    protected final Counter disconnects;
     /** Counter for bytes received from AMPS. */
     protected final Counter bytesFromAMPS;
     /** A list of splits that are being removed and need to be added to a {@link RecordsWithSplitIds}. */
@@ -160,8 +117,6 @@ public class AMPSSplitReader implements SplitReader<AMPSMessage, AMPSSplit> {
     protected final int sleepMillisAfterBlock;
     /** The set of header keys to preserve from a message. */
     protected final Set<AMPSSourceHeaderKeys> headerKeys;
-    /** The functional interface that will be called before an {@link HAClient} connects to AMPS. */
-    protected final ConnectorInitializer initCallback;
     /** The message used to wake up the reader. */
     protected final AMPSMessage poison = new AMPSMessage("Poison Message. Should not appear.".getBytes());
     
@@ -171,94 +126,44 @@ public class AMPSSplitReader implements SplitReader<AMPSMessage, AMPSSplit> {
     /** The charset used by the reader's client. */
     protected Charset charset = StandardCharsets.UTF_8;
 
+    private final AtomicInteger subscriptionIds;
+
+    private volatile boolean closed = false;
+
     /**
      * Constructor for the reader.
      */
-    public AMPSSplitReader(SourceReaderContext context, String uri, String topic, String clientName, String contentFilter, 
-                            String options, BookmarkStoreFunction bookmarkStoreFunction, ServerChooser serverChooser, String bookmark, 
-                            AMPSQueueSemantics queueSemantics, int ackBatchSize, int ackTimeout, int topN, 
-                            DeliveryGuarantee deliveryGuarantee, String subscribeCommand, ExceptionListener exceptionListener,
-                            int internalBufferSize, int batchSize, String orderBy, ReconnectDelayStrategy reconnectDelayStrategy, 
-                            int heartbeat, HAClient client, int skipN, int maxBacklog, boolean useSuffix, int sleepMillisAfterBlock,
-                            Set<AMPSSourceHeaderKeys> headerKeys, ConnectorInitializer initCallback) {
+    public AMPSSplitReader(SourceReaderContext context, HAClient client, String topic,
+                           String contentFilter, String options, String bookmark,
+                           AMPSQueueSemantics queueSemantics, int topN, String subscribeCommand,
+                           int internalBufferSize, int batchSize, String orderBy, int skipN,
+                           int maxBacklog, int sleepMillisAfterBlock, Set<AMPSSourceHeaderKeys> headerKeys,
+                           AtomicInteger subscriptionIds) {
         this.context = context;
-        this.uri = uri;
+        this.client = client;
+        this.clientName = client.getName();
         this.topic = topic;
-        this.originalName = clientName;
-
-        if (useSuffix) {
-            synchronized (clientNames) {
-                ClientNamePool clientNamePool = clientNames.getOrDefault(originalName, new ClientNamePool());
-                this.clientName = clientNamePool.getClientName(originalName);
-                clientNames.put(originalName, clientNamePool);
-            }
-        } else {
-            this.clientName = clientName;
-        }
-        
         this.contentFilter = contentFilter;
         this.options = options;
-
-        if (bookmarkStoreFunction != null) {
-            synchronized (bookmarkStoreFunction) {
-                this.bookmarkStore = bookmarkStoreFunction.apply(this.clientName);
-            }
-        } else {
-            this.bookmarkStore = null;
-        }
-
-        this.serverChooser = serverChooser;
         this.bookmark = bookmark;
         this.queueSemantics = queueSemantics;
-        this.ackBatchSize = ackBatchSize;
-        this.ackTimeout = ackTimeout;
         this.topN = topN;
-        this.deliveryGuarantee = deliveryGuarantee;
         this.subscribeCommand = subscribeCommand;
-        this.exceptionListener = exceptionListener;
         this.internalBufferSize = internalBufferSize;
         this.batchSize = batchSize;
         this.orderBy = orderBy;
-        this.reconnectDelayStrategy = reconnectDelayStrategy;
-        this.heartbeat = heartbeat;
-        this.client = client;
         this.skipN = skipN;
         this.maxBacklog = maxBacklog;
         this.sleepMillisAfterBlock = sleepMillisAfterBlock;
         this.headerKeys = headerKeys;
-        this.initCallback = initCallback;
-        
+        this.subscriptionIds = subscriptionIds;
         this.messages = new ArrayBlockingQueue<>(internalBufferSize);
-        this.includeTimestamps = options == null ? 
-            false : 
-            options.contains(Message.Options.Timestamp) || options.contains("timestamp");
-
-        this.connects = context.metricGroup()
-            .addGroup(SourceMetrics.Group.SOURCE)
-            .addGroup(SourceMetrics.Group.READER)
-            .counter(SourceMetrics.Metric.CONNECTS);
-
-        this.disconnects = context.metricGroup()
-            .addGroup(SourceMetrics.Group.SOURCE)
-            .addGroup(SourceMetrics.Group.READER)
-            .counter(SourceMetrics.Metric.DISCONNECTS);
-        
-        context.metricGroup()
-            .addGroup(SourceMetrics.Group.SOURCE)
-            .addGroup(SourceMetrics.Group.READER)
-            .gauge(SourceMetrics.Metric.USED_QUEUE_CAPACITY, () -> messages.size());
-
-        context.metricGroup()
-            .addGroup(SourceMetrics.Group.SOURCE)
-            .addGroup(SourceMetrics.Group.READER)
-            .gauge(SourceMetrics.Metric.REMAINING_QUEUE_CAPACITY, () -> messages.remainingCapacity());
-        
+        this.includeTimestamps = options != null &&
+            (options.contains(Message.Options.Timestamp) || options.contains("timestamp"));
         this.bytesFromAMPS = context.metricGroup().getIOMetricGroup().getNumBytesInCounter();
-
         try {
-            startClient();
-        } catch (Exception e) {
-            LOGGER.error("Failed to start client", e);
+            this.charset = client.allocateMessage().getDecoder().charset();
+        } catch (DisconnectedException e) {
             throw new RuntimeException(e);
         }
     }
@@ -292,6 +197,11 @@ public class AMPSSplitReader implements SplitReader<AMPSMessage, AMPSSplit> {
         }
 
         if (commands.size() == 1) {
+            int key = Integer.MAX_VALUE;
+            for (int existingKey : commands.keySet()) {
+                if (existingKey < key) key = existingKey;
+            }
+
             // If the reader only has one split, use drainTo
             List<AMPSMessage> drainedMessages = new ArrayList<>(messages.size() + 10);
 
@@ -314,12 +224,12 @@ public class AMPSSplitReader implements SplitReader<AMPSMessage, AMPSSplit> {
             int lastMessageIndex = drainedMessages.size() - 1;
             if (lastMessageIndex >= 0 && drainedMessages.get(lastMessageIndex).getAckType() == Message.AckType.Completed) {
                 // Update finished splits and remove the ack message
-                records.addFinishedSplit(commands.get(0).split.splitId());
+                records.addFinishedSplit(commands.get(key).split.splitId());
                 drainedMessages.remove(lastMessageIndex);
             }
             
             recordsFetched = drainedMessages.size();
-            records.addAll(commands.get(0).split.splitId(), drainedMessages);
+            records.addAll(commands.get(key).split.splitId(), drainedMessages);
         } else {
             if (!poisoned || !head.equals(poison)) {
                 if (head.getAckType() == Message.AckType.Completed) {
@@ -409,8 +319,8 @@ public class AMPSSplitReader implements SplitReader<AMPSMessage, AMPSSplit> {
 
         for (AMPSSplit splitToResume : splitsToResume) {
             LOGGER.debug("Resuming splits for '{}'", clientName);
-            for (int i = 0; i < commands.size(); i++) {
-                ReaderCommand possibleMatch = commands.get(i);
+            for (int key : commands.keySet()) {
+                ReaderCommand possibleMatch = commands.get(key);
 
                 // If the commandId is null, the subscription is paused, so it should be resumed in this case
                 if (splitToResume.splitId().equals(possibleMatch.split.splitId()) && possibleMatch.commandId == null) {
@@ -429,7 +339,7 @@ public class AMPSSplitReader implements SplitReader<AMPSMessage, AMPSSplit> {
                         }
 
                         possibleMatch.split = resumeSub;
-                        executeCommand(possibleMatch, i);
+                        executeCommand(possibleMatch);
                         break;
                     } catch (AMPSException ae) {
                         LOGGER.error("Failed to resume subscription for '{}'", clientName, ae);
@@ -451,129 +361,55 @@ public class AMPSSplitReader implements SplitReader<AMPSMessage, AMPSSplit> {
     }
 
     /**
-     * Closes the client.
+     * Closes the split reader.
+     *
+     * Wakes up {@link #fetch()} and unsubscribes from AMPS.
      */
     @Override
-    public void close() throws Exception {
-        LOGGER.info("Closing client '{}'", clientName);
+    public synchronized void close() throws Exception {
+        if (closed) return;
 
-        try {
-            client.unsubscribe();
-        } catch (DisconnectedException de) {
-            // Client is already disconnected and unsubscribed server-side
-        } catch (Exception e) {
-            LOGGER.error("Exception while unsubscribing client '{}'", clientName, e);
-        } finally {
-            client.close();
-        }
+        LOGGER.info("Closing split reader for client '{}'", clientName); 
+        closed = true;
+        messages.clear();
+        wakeUp();
 
-        try {
-            BookmarkStore currentBookmarkStore = client.getBookmarkStore();
-
-            if (currentBookmarkStore instanceof LoggedBookmarkStore) {
-                ((LoggedBookmarkStore) currentBookmarkStore).prune();
-            }
-
-            if (currentBookmarkStore != null) {
-                currentBookmarkStore.close();
-            }
-        } catch (Exception e) {
-            LOGGER.error("Exception while closing bookmark store for client '{}'", clientName, e);
-        }
-    
-        synchronized (clientNames) {
-            ClientNamePool clientNamePool = clientNames.get(originalName);
-            if (clientNamePool != null) {
-                clientNamePool.returnClientName(clientName);
-                clientNames.put(originalName, clientNamePool);
+        Exception failure = null;
+        for (ReaderCommand command : commands.values()) {
+            if (command.commandId == null) continue;
+            try {
+                client.unsubscribe(command.commandId);
+            } catch (DisconnectedException ignored) {
+                // The server has already removed the subscription.
+            } catch (Exception e) {
+                if (failure == null) failure = e;
+                else failure.addSuppressed(e);
+            } finally {
+                command.commandId = null;
             }
         }
+        if (failure != null) {
+            LOGGER.error("Exception while closing split reader for client '{}'", clientName, failure);
+            throw failure;
+        }
 
-        LOGGER.info("Closed client '{}'", clientName);
+        LOGGER.info("Closed split reader for client '{}'", clientName);
     }
 
     /**
-     * Starts the client.
+     * Gets the internal queue's current size.
      *
-     * @throws Exception If the client has an issue while starting.
+     * @return The capacity of the queue.
      */
-    private void startClient() throws Exception {
-        LOGGER.info("Starting client '{}'", clientName);
+    public int getUsedQueueCapacity() { return messages.size(); }
 
-        if (serverChooser != null) {
-            LOGGER.debug("Set server chooser");
-            client.setServerChooser(serverChooser);
-        } else {
-            LOGGER.debug("Create and set server chooser using URI");
-            DefaultServerChooser defaultChooser = new DefaultServerChooser();
-            defaultChooser.add(uri);
-            client.setServerChooser(defaultChooser);
-        }
+    /**
+     * Gets the internal queue's remaining capacity.
+     *
+     * @return The amount of messages that can be added to the queue.
+     */
+    public int getRemainingQueueCapacity() { return messages.remainingCapacity(); }
 
-        if (exceptionListener != null) {
-            LOGGER.debug("Set exception listener");
-            client.setExceptionListener(exceptionListener);
-        }
-
-        if (bookmarkStore != null) {
-            LOGGER.debug("Set bookmark store");
-            client.setBookmarkStore(bookmarkStore);
-        }
-
-        if (queueSemantics != AMPSQueueSemantics.NONE) {
-            LOGGER.debug("Set ack batch size: {}", ackBatchSize);
-            client.setAckBatchSize(ackBatchSize);
-            LOGGER.debug("Set ack timeout: {}", ackTimeout);
-            client.setTimeout(ackTimeout);
-        }
-
-        if (reconnectDelayStrategy != null) {
-            LOGGER.debug("Set reconnect delay strategy");
-            client.setReconnectDelayStrategy(reconnectDelayStrategy);
-        }
-
-        client.addConnectionStateListener((int newState) -> {
-            switch (newState) {
-                case ConnectionStateListener.Connected -> {
-                    LOGGER.debug("Changed connection state: '{}' connected to AMPS", clientName);
-                    connects.inc();
-                }
-                case ConnectionStateListener.Disconnected -> {
-                    LOGGER.debug("Changed connection state: '{}' was disconnected from AMPS", clientName);
-                    disconnects.inc();
-                }
-                default -> {}
-            }
-        });
-
-        if (heartbeat > 0) {
-            LOGGER.debug("Set heartbeat with interval: {}", heartbeat);
-            client.setHeartbeat(heartbeat);
-        }
-
-        LOGGER.debug("Set name to '{}'", clientName);
-        client.setName(clientName);
-
-        if (sleepMillisAfterBlock > 0) {
-            LOGGER.debug("Set sleep after blocking: {} millisecond(s)", sleepMillisAfterBlock);
-        }
-
-        if (initCallback != null) {
-            LOGGER.debug("Entering provided connector initializer {}", initCallback);
-            initCallback.init(client);
-            LOGGER.debug("Exited provided connector initializer {}", initCallback);
-        }
-
-        if (client.getTransport() == null) {
-            LOGGER.debug("Connect and logon client '{}'", clientName);
-            client.connectAndLogon();
-        }
-
-        this.charset = client.allocateMessage().getDecoder().charset();
-
-        LOGGER.info("Started client '{}'", client.getName());
-    }
-    
     /**
      * Removes subscriptions based on a collection of splits.
      *
@@ -582,8 +418,8 @@ public class AMPSSplitReader implements SplitReader<AMPSMessage, AMPSSplit> {
     protected void removeSplits(Collection<AMPSSplit> splitsToPause) {
         for (AMPSSplit splitToPause : splitsToPause) {
             LOGGER.debug("Removing splits for '{}'", clientName);
-            for (int i = 0; i < commands.size(); i++) {
-                ReaderCommand possibleMatch = commands.get(i);
+            for (int key : commands.keySet()) {
+                ReaderCommand possibleMatch = commands.get(key);
 
                 if (splitToPause.splitId().equals(possibleMatch.split.splitId()) && possibleMatch.commandId != null) {
                     try {
@@ -603,9 +439,8 @@ public class AMPSSplitReader implements SplitReader<AMPSMessage, AMPSSplit> {
      * Executes a command based on fields and an {@link AMPSSplit}.
      *
      * @param readerCommand The reader subscription the {@link Command} will be tied to.
-     * @param subIndex The index of the reader subscription in the subs field.
      */
-    protected void executeCommand(ReaderCommand readerCommand, int subIndex) {
+    protected void executeCommand(ReaderCommand readerCommand) {
         LOGGER.info("Adding '{}' command to '{}'", subscribeCommand, clientName);
         Command command = new Command(subscribeCommand);
         
@@ -725,11 +560,12 @@ public class AMPSSplitReader implements SplitReader<AMPSMessage, AMPSSplit> {
 
         try {
             readerCommand.commandId = client.executeAsync(command, new MessageHandler() {
-                private final int index = subIndex;
+                private final int index = readerCommand.subIndex;
                 private final Field mhSubId = readerCommand.subId;
 
                 @Override
                 public void invoke(Message message) {
+                    if (closed) return;
                     bytesFromAMPS.inc(message.isLengthNull() ? 0 : message.getDataRaw().length);
 
                     try {
@@ -788,7 +624,9 @@ public class AMPSSplitReader implements SplitReader<AMPSMessage, AMPSSplit> {
                             addHeaders(msg, message);
                         }
                         
-                        messages.put(msg);
+                        while (!closed && !messages.offer(msg, 50, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                            // Retirement releases callbacks waiting on a full buffer.
+                        }
 
                         if (LOGGER.isTraceEnabled()) {
                             LOGGER.trace("Add {} to buffer for '{}'", msg, clientName);
@@ -837,58 +675,18 @@ public class AMPSSplitReader implements SplitReader<AMPSMessage, AMPSSplit> {
         LOGGER.debug("Adding {} new split(s) to '{}'", splits.size(), clientName);
 
         splits.forEach(split -> {
-            ReaderCommand readerCommand = new ReaderCommand(split, commands.size(), null);
-            StringField subId = readerCommand.subId;
-
-            commands.add(readerCommand);
-
-            if (useInternalBookmarkStore()) {
-                try {
-                    recoveryPointAdapter.init(new AMPSFlinkRP(subId, split.getBookmark()));
-                } catch (Exception e) {
-                    LOGGER.error("Failed to set up RecoveryPointAdapter for '{}'", clientName, e);
-                    throw new RuntimeException(e);
-                }
-            }
+            ReaderCommand readerCommand = new ReaderCommand(split, subscriptionIds.getAndIncrement(), null);
+            commands.put(readerCommand.subIndex, readerCommand);
         });
 
-        if (useInternalBookmarkStore()) {
-            LOGGER.debug("Set MemoryBookmarkStore and RecoveryPointAdapter for '{}'", clientName);
-
-            try { 
-                client.disconnect();
-
-                // This bookmark store will always be a DefaultBookmarkStore or the MemoryBookmarkStore set by addSplits previously.
-                client.getBookmarkStore().close();
-
-                client.setBookmarkStore(new MemoryBookmarkStore(
-                    commands.size(),
-                    recoveryPointAdapter));
-
-                client.connectAndLogon();
-            } catch (Exception e) {
-                LOGGER.error("Failed to set up MemoryBookmarkStore for '{}'", clientName, e);
-                throw new RuntimeException(e);
-            }
-        }
-
-        for (int i = 0; i < commands.size(); i++) {
-            if (commands.get(i).commandId == null) {
+        for (int key : commands.keySet()) {
+            if (commands.get(key).commandId == null) {
                 // Only execute a command if not already subscribed
-                executeCommand(commands.get(i), i);
+                executeCommand(commands.get(key));
             }
         }
     }
     
-    /** 
-     * Used to determine if a {@link MemoryBookmarkStore} with a {@link com.crankuptheamps.client.RecoveryPointAdapter} that uses Flink's checkpoints will be used. 
-     */
-    protected boolean useInternalBookmarkStore() {
-        return deliveryGuarantee != DeliveryGuarantee.NONE && 
-            (client.getBookmarkStore() instanceof DefaultBookmarkStore || bookmarkStore == null) && 
-            queueSemantics == AMPSQueueSemantics.NONE;
-    }
-
     /**
      * Class to keep track of the commands for an {@link com.crankuptheamps.flink.source.reader.AMPSSplitReader}.
      */

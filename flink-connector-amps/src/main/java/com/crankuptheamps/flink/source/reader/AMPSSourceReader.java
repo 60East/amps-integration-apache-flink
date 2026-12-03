@@ -27,23 +27,32 @@ package com.crankuptheamps.flink.source.reader;
 
 import java.beans.ExceptionListener;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import com.crankuptheamps.client.BookmarkStore;
+import com.crankuptheamps.client.ConnectionStateListener;
 import com.crankuptheamps.client.DefaultBookmarkStore;
+import com.crankuptheamps.client.DefaultServerChooser;
 import com.crankuptheamps.client.HAClient;
+import com.crankuptheamps.client.LoggedBookmarkStore;
+import com.crankuptheamps.client.MemoryBookmarkStore;
 import com.crankuptheamps.client.ReconnectDelayStrategy;
 import com.crankuptheamps.client.ServerChooser;
 import com.crankuptheamps.client.exception.AMPSException;
 import com.crankuptheamps.client.fields.Field;
+import com.crankuptheamps.flink.source.metrics.SourceMetrics;
 import com.crankuptheamps.flink.source.reader.deserializer.AMPSDeserializationSchema;
 import com.crankuptheamps.flink.source.split.AMPSSplit;
 import com.crankuptheamps.flink.source.split.AMPSSplitState;
 import com.crankuptheamps.flink.util.AMPSMessage;
 import com.crankuptheamps.flink.util.AMPSQueueSemantics;
 import com.crankuptheamps.flink.util.AMPSSourceHeaderKeys;
+import com.crankuptheamps.flink.util.ClientNamePool;
 import com.crankuptheamps.flink.util.function.BookmarkStoreFunction;
 import com.crankuptheamps.flink.util.function.ConnectorInitializer;
 
@@ -53,12 +62,13 @@ import org.apache.flink.api.connector.source.SourceReaderContext;
 import org.apache.flink.configuration.Configuration;
 import org.apache.flink.connector.base.DeliveryGuarantee;
 import org.apache.flink.connector.base.source.reader.SingleThreadMultiplexSourceReaderBase;
+import org.apache.flink.metrics.Counter;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * The {@link org.apache.flink.api.connector.source.SourceReader} for the {@link com.crankuptheamps.flink.source.AMPSSource}. 
+ * The {@link org.apache.flink.api.connector.source.SourceReader} for the {@link com.crankuptheamps.flink.source.AMPSSource}.
  *
  * It connects to AMPS, subscribes based on its given splits, and emits the received messages as records.
  *
@@ -68,13 +78,36 @@ import org.slf4j.LoggerFactory;
 public class AMPSSourceReader<OUT> extends SingleThreadMultiplexSourceReaderBase<AMPSMessage, OUT, AMPSSplit, AMPSSplitState>  {
 
     private static final Logger LOGGER = LoggerFactory.getLogger(AMPSSourceReader.class);
-    
+    private static final Map<String, ClientNamePool> clientNames = new HashMap<>();
+
     /** The shared client. */
     protected final HAClient client;
     /** The queue semantics for this reader. */
     protected final AMPSQueueSemantics queueSemantics;
     /** Flag for if bookmarks are discarded after a record is emitted. */
     protected final boolean discardAfterEmit;
+
+    private final List<AMPSSplit> pendingSplits = new ArrayList<>();
+    private final ReaderResources resources;
+    private final String originalName;
+    private final boolean useSuffix;
+    private final BookmarkStoreFunction bookmarkStoreFunction;
+    private final SourceReaderContext context;
+    private final int internalBufferSize;
+    private final ServerChooser serverChooser;
+    private final ExceptionListener exceptionListener;
+    private final ReconnectDelayStrategy reconnectDelayStrategy;
+    private final int heartbeat;
+    private final ConnectorInitializer initCallback;
+    private final DeliveryGuarantee deliveryGuarantee;
+    private final String uri;
+    private final int ackBatchSize;
+    private final int ackTimeout;
+
+    private String activeName;
+    private BookmarkStore bookmarkStore;
+    private boolean started = false;
+    private boolean closed = false;
 
     /**
      * Creates a new {@link AMPSSourceReader}.
@@ -115,17 +148,35 @@ public class AMPSSourceReader<OUT> extends SingleThreadMultiplexSourceReaderBase
     public AMPSSourceReader(SourceReaderContext context, AMPSDeserializationSchema<OUT> deserializationSchema,
                            String uri, String topic, String clientName, String contentFilter, String options,
                            BookmarkStoreFunction bookmarkStoreFunction, ServerChooser serverChooser, String bookmark, AMPSQueueSemantics queueSemantics,
-                           int ackBatchSize, int ackTimeout, int topN, DeliveryGuarantee deliveryGuarantee, String subscribeCommand, 
-                           ExceptionListener exceptionListener, int internalBufferSize, int batchSize, String orderBy, 
+                           int ackBatchSize, int ackTimeout, int topN, DeliveryGuarantee deliveryGuarantee, String subscribeCommand,
+                           ExceptionListener exceptionListener, int internalBufferSize, int batchSize, String orderBy,
                            ReconnectDelayStrategy reconnectDelayStrategy, int heartbeat, HAClient client, Configuration config,
-                           int skipN, int maxBacklog, boolean useSuffix, long pruneInterval, int sleepMillisAfterBlock, 
+                           int skipN, int maxBacklog, boolean useSuffix, long pruneInterval, int sleepMillisAfterBlock,
                            boolean discardAfterEmit, Set<AMPSSourceHeaderKeys> headerKeys, ConnectorInitializer initCallback) {
+        this(context, deserializationSchema, uri, topic, clientName, contentFilter, options,
+            bookmarkStoreFunction, serverChooser, bookmark, queueSemantics, ackBatchSize, ackTimeout,
+            topN, deliveryGuarantee, subscribeCommand, exceptionListener, internalBufferSize, batchSize,
+            orderBy, reconnectDelayStrategy, heartbeat, client, config, skipN, maxBacklog, useSuffix,
+            pruneInterval, sleepMillisAfterBlock, discardAfterEmit, headerKeys, initCallback,
+            new ReaderResources());
+    }
+
+    private AMPSSourceReader(SourceReaderContext context, AMPSDeserializationSchema<OUT> deserializationSchema,
+                           String uri, String topic, String clientName, String contentFilter, String options,
+                           BookmarkStoreFunction bookmarkStoreFunction, ServerChooser serverChooser, String bookmark, AMPSQueueSemantics queueSemantics,
+                           int ackBatchSize, int ackTimeout, int topN, DeliveryGuarantee deliveryGuarantee, String subscribeCommand,
+                           ExceptionListener exceptionListener, int internalBufferSize, int batchSize, String orderBy,
+                           ReconnectDelayStrategy reconnectDelayStrategy, int heartbeat, HAClient client, Configuration config,
+                           int skipN, int maxBacklog, boolean useSuffix, long pruneInterval, int sleepMillisAfterBlock,
+                           boolean discardAfterEmit, Set<AMPSSourceHeaderKeys> headerKeys, ConnectorInitializer initCallback, ReaderResources resources) {
         super(
-            () -> new AMPSSplitReader(context, uri, topic, clientName, contentFilter, options, 
-                                        bookmarkStoreFunction, serverChooser, bookmark, queueSemantics, ackBatchSize, ackTimeout, topN, 
-                                        deliveryGuarantee, subscribeCommand, exceptionListener, internalBufferSize, batchSize, 
-                                        orderBy, reconnectDelayStrategy, heartbeat, client, skipN, maxBacklog, useSuffix, 
-                                        sleepMillisAfterBlock, headerKeys, initCallback),
+            () -> {
+                AMPSSplitReader reader = new AMPSSplitReader(context, client, topic, contentFilter,
+                    options, bookmark, queueSemantics, topN, subscribeCommand, internalBufferSize,
+                    batchSize, orderBy, skipN, maxBacklog, sleepMillisAfterBlock, headerKeys, resources.subscriptionIds);
+                resources.current = reader;
+                return reader;
+            },
             new AMPSRecordEmitter<>(context, options, queueSemantics, client, discardAfterEmit, pruneInterval, deserializationSchema),
             config,
             context);
@@ -133,6 +184,219 @@ public class AMPSSourceReader<OUT> extends SingleThreadMultiplexSourceReaderBase
         this.client = client;
         this.queueSemantics = queueSemantics;
         this.discardAfterEmit = discardAfterEmit;
+        this.resources = resources;
+        this.originalName = clientName;
+        this.useSuffix = useSuffix;
+        this.bookmarkStoreFunction = bookmarkStoreFunction;
+        this.context = context;
+        this.internalBufferSize = internalBufferSize;
+        this.serverChooser = serverChooser;
+        this.exceptionListener = exceptionListener;
+        this.reconnectDelayStrategy = reconnectDelayStrategy;
+        this.heartbeat = heartbeat;
+        this.initCallback = initCallback;
+        this.deliveryGuarantee = deliveryGuarantee;
+        this.uri = uri;
+        this.ackBatchSize = ackBatchSize;
+        this.ackTimeout = ackTimeout;
+    }
+
+    @Override
+    public synchronized void start() {
+        if (closed) throw new IllegalStateException("Reader is closed");
+        if (started) return;
+        try {
+            if (useSuffix) {
+                synchronized (clientNames) {
+                    ClientNamePool pool = clientNames.computeIfAbsent(originalName, ignored -> new ClientNamePool());
+                    activeName = pool.getClientName(originalName);
+                }
+            } else {
+                activeName = originalName;
+            }
+
+            LOGGER.info("Starting client '{}'", activeName);
+
+            if (bookmarkStoreFunction != null) {
+                synchronized (bookmarkStoreFunction) {
+                    bookmarkStore = bookmarkStoreFunction.apply(activeName);
+                }
+            }
+            if (bookmarkStore == null && queueSemantics == AMPSQueueSemantics.NONE
+                    && deliveryGuarantee != DeliveryGuarantee.NONE) {
+                bookmarkStore = new MemoryBookmarkStore();
+            }
+
+            Counter connects = context.metricGroup().addGroup(SourceMetrics.Group.SOURCE)
+                .addGroup(SourceMetrics.Group.READER).counter(SourceMetrics.Metric.CONNECTS);
+            Counter disconnects = context.metricGroup().addGroup(SourceMetrics.Group.SOURCE)
+                .addGroup(SourceMetrics.Group.READER).counter(SourceMetrics.Metric.DISCONNECTS);
+            context.metricGroup().addGroup(SourceMetrics.Group.SOURCE).addGroup(SourceMetrics.Group.READER)
+                .gauge(SourceMetrics.Metric.USED_QUEUE_CAPACITY,
+                    () -> resources.current == null ? 0 : resources.current.getUsedQueueCapacity());
+            context.metricGroup().addGroup(SourceMetrics.Group.SOURCE).addGroup(SourceMetrics.Group.READER)
+                .gauge(SourceMetrics.Metric.REMAINING_QUEUE_CAPACITY,
+                    () -> resources.current == null ? internalBufferSize : resources.current.getRemainingQueueCapacity());
+
+            if (serverChooser != null) {
+                LOGGER.debug("Set server chooser");
+                client.setServerChooser(serverChooser);
+            } else {
+                LOGGER.debug("Create and set server chooser using URI");
+                DefaultServerChooser defaultChooser = new DefaultServerChooser();
+                defaultChooser.add(uri);
+                client.setServerChooser(defaultChooser);
+            }
+
+            if (exceptionListener != null) {
+                LOGGER.debug("Set exception listener");
+                client.setExceptionListener(exceptionListener);
+            }
+
+            if (bookmarkStore != null) {
+                LOGGER.debug("Set bookmark store");
+                client.setBookmarkStore(bookmarkStore);
+            } else {
+                bookmarkStore = client.getBookmarkStore();
+            }
+
+            if (queueSemantics != AMPSQueueSemantics.NONE) {
+                LOGGER.debug("Set ack batch size: {}", ackBatchSize);
+                client.setAckBatchSize(ackBatchSize);
+                LOGGER.debug("Set ack timeout: {}", ackTimeout);
+                client.setTimeout(ackTimeout);
+            }
+
+            if (reconnectDelayStrategy != null) {
+                LOGGER.debug("Set reconnect delay strategy");
+                client.setReconnectDelayStrategy(reconnectDelayStrategy);
+            }
+
+            client.addConnectionStateListener((int newState) -> {
+                switch (newState) {
+                    case ConnectionStateListener.Connected -> {
+                        LOGGER.debug("Changed connection state: '{}' connected to AMPS", activeName);
+                        connects.inc();
+                    }
+                    case ConnectionStateListener.Disconnected -> {
+                        LOGGER.debug("Changed connection state: '{}' was disconnected from AMPS", activeName);
+                        disconnects.inc();
+                    }
+                    default -> {}
+                }
+            });
+
+            if (heartbeat > 0) {
+                LOGGER.debug("Set heartbeat with interval: {}", heartbeat);
+                client.setHeartbeat(heartbeat);
+            }
+
+            LOGGER.debug("Set name to '{}'", activeName);
+            client.setName(activeName);
+
+            if (initCallback != null) {
+                LOGGER.debug("Entering provided connector initializer {}", initCallback);
+                try {
+                    initCallback.init(client);
+                } catch (Exception e) {
+                    LOGGER.error("Exception during connector initializer", e);
+                    throw e;
+                } finally {
+                    if (client.getBookmarkStore() != bookmarkStore) {
+                        LOGGER.debug("Bookmark store was changed during connector initializer. Closing generated bookmark store");
+
+                        try {
+                            bookmarkStore.close();
+                        } catch (Exception e) {
+                            LOGGER.error("Failed to close generated bookmark store", e);
+                        }
+
+                        bookmarkStore = client.getBookmarkStore();
+                    }
+                }
+                LOGGER.debug("Exited provided connector initializer {}", initCallback);
+            }
+
+            if (client.getTransport() == null) {
+                LOGGER.debug("Connect and logon client '{}'", activeName);
+                client.connectAndLogon();
+            }
+
+            started = true;
+            super.start();
+
+            if (!pendingSplits.isEmpty()) {
+                super.addSplits(new ArrayList<>(pendingSplits));
+                pendingSplits.clear();
+            }
+        } catch (Exception e) {
+            LOGGER.error("Failed to start client '{}'", activeName, e);
+            try { 
+                close();
+            } catch (Exception cleanup) {
+                e.addSuppressed(cleanup);
+            }
+            if (e instanceof RuntimeException) throw (RuntimeException) e;
+            else throw new RuntimeException(e);
+        }
+        LOGGER.info("Started client '{}'", activeName);
+    }
+
+    @Override
+    public synchronized void addSplits(List<AMPSSplit> splits) {
+        if (closed) throw new IllegalStateException("Reader is closed");
+        if (!started) pendingSplits.addAll(splits);
+        else super.addSplits(splits);
+    }
+
+    @Override
+    public synchronized void close() throws Exception {
+        if (closed) return;
+        closed = true;
+        pendingSplits.clear();
+
+        Exception failure = null;
+
+        try {
+            super.close(); 
+        } catch (Exception e) {
+            failure = e;
+        }
+
+        try {
+            client.close();
+        } catch (Exception e) {
+            failure = accumulate(failure, e);
+        }
+
+        if (bookmarkStore instanceof LoggedBookmarkStore) {
+            try {
+                ((LoggedBookmarkStore) bookmarkStore).prune();
+            } catch (Exception e) {
+                failure = accumulate(failure, e);
+            }
+        }
+        if (bookmarkStore != null) {
+            try {
+                bookmarkStore.close();
+            } catch (Exception e) {
+                failure = accumulate(failure, e);
+            }
+        }
+
+        if (useSuffix && activeName != null) {
+            synchronized (clientNames) {
+                clientNames.get(originalName).returnClientName(activeName);
+            }
+        }
+
+        if (failure != null) throw failure;
+    }
+
+    private static Exception accumulate(Exception first, Exception next) {
+        if (first == null) return next;
+        if (first != next) first.addSuppressed(next);
+        return first;
     }
 
     /**
@@ -227,12 +491,12 @@ public class AMPSSourceReader<OUT> extends SingleThreadMultiplexSourceReaderBase
         if (queueSemantics != AMPSQueueSemantics.AT_LEAST_ONCE) return;
 
         Map<Long, List<AMPSMessage>> messageMap = ((AMPSRecordEmitter<OUT>) recordEmitter).getPendingMessagesByCheckpoint();
-        
+
         for (long checkpointKey : messageMap.keySet()) {
             // Subsume all checkpoints that came before the checkpointId
             if (checkpointKey <= checkpointId) {
                 List<AMPSMessage> completedMessages = messageMap.remove(checkpointKey);
-                
+
                 if (completedMessages == null) continue;
 
                 LOGGER.debug("Acking {} message(s)", completedMessages.size());
@@ -250,7 +514,7 @@ public class AMPSSourceReader<OUT> extends SingleThreadMultiplexSourceReaderBase
 
     /**
      * Called if a checkpoint is aborted.
-     * 
+     *
      * Because of the checkpointing subsuming contract, this will only affect the
      * map if it is an "at-least-once" queue to ensure all the messages that
      * were emitted are canceled rather than acked in {@link #notifyCheckpointComplete(long)}.
@@ -271,7 +535,7 @@ public class AMPSSourceReader<OUT> extends SingleThreadMultiplexSourceReaderBase
 
             for (AMPSMessage message : abortedMessages) {
                 if (message == null) continue;
-                
+
                 byte[] topic = message.getTopicRaw();
                 byte[] bookmark = message.getBookmarkRaw();
 
@@ -290,8 +554,6 @@ public class AMPSSourceReader<OUT> extends SingleThreadMultiplexSourceReaderBase
      * @param checkpointId The ID of the checkpoint that contains the bookmarks that need to be discarded.
      */
     private void discardBookmarks(long checkpointId) throws Exception {
-        BookmarkStore bookmarkStore = client.getBookmarkStore();
-
         Map<Long, List<AMPSMessage>> messageMap = ((AMPSRecordEmitter<OUT>) recordEmitter).getPendingMessagesByCheckpoint();
 
         for (long checkpointKey : messageMap.keySet()) {
@@ -342,6 +604,15 @@ public class AMPSSourceReader<OUT> extends SingleThreadMultiplexSourceReaderBase
     @VisibleForTesting
     public AMPSRecordEmitter<OUT> getRecordEmitter() {
         return (AMPSRecordEmitter<OUT>) recordEmitter;
+    }
+
+    /**
+     * Class meant to help keep track of subscription IDs and the
+     * currently active AMPSSplitReader.
+     */
+    private static class ReaderResources {
+        final AtomicInteger subscriptionIds = new AtomicInteger(0);
+        volatile AMPSSplitReader current;
     }
 }
 

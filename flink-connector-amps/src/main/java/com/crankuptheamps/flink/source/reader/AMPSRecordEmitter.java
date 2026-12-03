@@ -30,6 +30,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.locks.Lock;
+import java.util.concurrent.locks.ReentrantLock;
 
 import com.crankuptheamps.client.AMPSTimestamp;
 import com.crankuptheamps.client.BookmarkStore;
@@ -88,6 +90,8 @@ public class AMPSRecordEmitter<OUT> implements RecordEmitter<AMPSMessage, OUT, A
     protected final long pruneInterval;
     /** The schema used to deserialize and process messages from AMPS. */
     protected final AMPSDeserializationSchema<OUT> deserializationSchema;
+    /** The lock used when updating or clearing lastEmittedMessages. */
+    protected final Lock lock = new ReentrantLock();
 
     /** List that holds the messages that have been emitted to Flink but have not been snapshotted. */
     protected List<AMPSMessage> pendingMessages = new ArrayList<>();
@@ -149,8 +153,13 @@ public class AMPSRecordEmitter<OUT> implements RecordEmitter<AMPSMessage, OUT, A
                 splitState.incBookmarksDiscarded();
 
                 pruneBookmarkStore(bookmarkStore);
-            } else {
-                lastEmittedMessages.put(element.getSplitIndex(), element);
+            } else if (queueSemantics == AMPSQueueSemantics.NONE) {
+                lock.lock();
+                try {
+                    lastEmittedMessages.put(element.getSplitIndex(), element);
+                } finally {
+                    lock.unlock();
+                }
             }
 
             switch (queueSemantics) {
@@ -169,7 +178,7 @@ public class AMPSRecordEmitter<OUT> implements RecordEmitter<AMPSMessage, OUT, A
             }
         } catch (Exception e) {
             LOGGER.error("Failed to emit record", e);
-            throw new Exception(e);
+            throw e;
         }
     }
 
@@ -182,8 +191,14 @@ public class AMPSRecordEmitter<OUT> implements RecordEmitter<AMPSMessage, OUT, A
             pendingMessagesByCheckpoint.put(checkpointId, pendingMessages);
             pendingMessages = new ArrayList<>();
         } else if (queueSemantics == AMPSQueueSemantics.NONE && !lastEmittedMessages.isEmpty()) {
-            // For none, only the last emitted message is needed to discard all previous bookmarks
-            pendingMessagesByCheckpoint.put(checkpointId, new ArrayList<>(lastEmittedMessages.values()));
+            lock.lock();
+            try {
+                // For none, only the last emitted message is needed to discard all previous bookmarks
+                pendingMessagesByCheckpoint.put(checkpointId, new ArrayList<>(lastEmittedMessages.values()));
+                lastEmittedMessages.clear();
+            } finally {
+                lock.unlock();
+            }
         }
         // At-most-once queues already acked messages, so nothing needs to be snapshotted
     }
