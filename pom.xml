@@ -67,7 +67,7 @@ under the License.
         <!-- Dependency Versions -->
         <amps.client.version>5.3.5.11</amps.client.version>
         <java.version>17</java.version>
-        <flink.version>2.3.0</flink.version>
+        <flink.version>2.3.1</flink.version>
         <flink.docs.version>2.3</flink.docs.version>
         <slfj4.version>2.0.17</slfj4.version>
         <slfj4.simple.version>2.0.9</slfj4.simple.version>
