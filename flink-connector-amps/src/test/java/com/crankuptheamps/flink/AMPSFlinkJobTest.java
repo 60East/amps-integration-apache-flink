@@ -39,6 +39,7 @@ import java.util.List;
 import java.util.Set;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 
@@ -151,15 +152,16 @@ public class AMPSFlinkJobTest {
     @Nested
     public class DataStreamV1 {
         protected static final String PREFIX = "testV1";
+        private static final ConcurrentHashMap<String, LinkedBlockingQueue<String>> values = new ConcurrentHashMap<>();
+
+        private static LinkedBlockingQueue<String> registerQueue(String key) {
+            LinkedBlockingQueue<String> queue = new LinkedBlockingQueue<>(100);
+            values.put(key, queue);
+            return queue;
+        }
 
         @Nested
         public class BasicSourceSinkTest {
-            private static final LinkedBlockingQueue<String> values = new LinkedBlockingQueue<>(100);
-            
-            @BeforeEach
-            public void resetValues() {
-                values.clear();
-            }
 
             @Test
             @Timeout(value = TestConstants.NORMAL_TIMEOUT, unit = TimeUnit.SECONDS)
@@ -193,10 +195,11 @@ public class AMPSFlinkJobTest {
                         .process(new ProcessFunction<String, String>() {
                             @Override
                             public void processElement(String value, ProcessFunction<String, String>.Context ctx, org.apache.flink.util.Collector<String> output) throws Exception {
-                                values.offer(value);
+                                values.get(topic).offer(value);
                             }
                         });
 
+                    LinkedBlockingQueue<String> queue = registerQueue(topic);
                     jc = env.executeAsync(topic);
 
                     t.start();
@@ -205,7 +208,7 @@ public class AMPSFlinkJobTest {
                     Set<String> messages = new HashSet<>();
 
                     while (messages.size() < publisherMax) {
-                        messages.add(values.take());
+                        messages.add(queue.take());
                     }
 
                     assertEquals(publisherMax, messages.size(), "All intended messages should arrive");
@@ -442,13 +445,7 @@ public class AMPSFlinkJobTest {
 
         @Nested
         public class BookmarkSubJobTest {
-            private static final LinkedBlockingQueue<String> values = new LinkedBlockingQueue<>(100);
-            
-            @BeforeEach
-            public void resetValues() {
-                values.clear();
-            }
-            
+
             @Test
             @Timeout(value = TestConstants.NORMAL_TIMEOUT, unit = TimeUnit.SECONDS)
             public void testBookmarkSubWithTimestampsJob() throws Exception {
@@ -482,7 +479,7 @@ public class AMPSFlinkJobTest {
                         .process(new ProcessFunction<String, String>() {
                             @Override
                             public void processElement(String value, ProcessFunction<String, String>.Context ctx, org.apache.flink.util.Collector<String> output) throws Exception {
-                                values.offer(ctx.timestamp().toString());
+                                values.get(topic).offer(ctx.timestamp().toString());
                             }
                         });
 
@@ -490,14 +487,15 @@ public class AMPSFlinkJobTest {
                         .process(new ProcessFunction<String, String>() {
                             @Override
                             public void processElement(String value, ProcessFunction<String, String>.Context ctx, org.apache.flink.util.Collector<String> output) throws Exception {
-                                values.offer(ctx.timestamp().toString());
+                                values.get(topic).offer(ctx.timestamp().toString());
                             }
                         });
 
+                    LinkedBlockingQueue<String> queue = registerQueue(topic);
                     env.execute(topic);
                     
-                    long first = Long.parseLong(values.take());
-                    long second = Long.parseLong(values.take());
+                    long first = Long.parseLong(queue.take());
+                    long second = Long.parseLong(queue.take());
 
                     assertTrue((first == Long.MIN_VALUE && second > 0) || (first > 0 && second == Long.MIN_VALUE), "Should have a min value long and timestamp long.");
                 }
@@ -527,15 +525,16 @@ public class AMPSFlinkJobTest {
                         .process(new ProcessFunction<String, String>() {
                             @Override
                             public void processElement(String value, ProcessFunction<String, String>.Context ctx, org.apache.flink.util.Collector<String> output) throws Exception {
-                                values.offer(value);
+                                values.get(topic).offer(value);
                             }
                         });
 
+                    LinkedBlockingQueue<String> queue = registerQueue(topic);
                     jc = env.executeAsync(topic);
 
                     List<String> messages = new ArrayList<>();
                     while (messages.size() < max) {
-                        messages.add(values.take());
+                        messages.add(queue.take());
                     }
 
                     assertEquals(max, messages.size(), "Should have received messages");
@@ -547,14 +546,15 @@ public class AMPSFlinkJobTest {
             }
             
             @Test
-            @Timeout(value = TestConstants.NORMAL_TIMEOUT, unit = TimeUnit.SECONDS)
+            @Timeout(value = TestConstants.LONG_TIMEOUT, unit = TimeUnit.SECONDS)
             public void testBookmarkSubCheckpointingJob() throws Exception {
                 final String topic = PREFIX + "BookmarkSubCheckpointingJob";
                 
                 final String data = getData();
                 final int max = 10;
                 final int failAt = max - 1;
-                final int checkpointInterval = 250;
+                final int checkpointInterval = 500;
+                final String rate = "rate=" + max;
 
                 AMPSSource<String> source = AMPSSource.<String>builder()
                     .setUri(TestConstants.URI)
@@ -564,6 +564,7 @@ public class AMPSFlinkJobTest {
                     .setContentFilter("/data = '" + data + "'")
                     .setDeserializationSchema(TestConstants.getStringSchema())
                     .setDeliveryGuarantee(DeliveryGuarantee.AT_LEAST_ONCE)
+                    .setOptions(rate)
                     .setUseSuffix(true)
                     .build();
 
@@ -580,10 +581,8 @@ public class AMPSFlinkJobTest {
             
                             @Override
                             public void processElement(String value, ProcessFunction<String, String>.Context ctx, org.apache.flink.util.Collector<String> output) throws Exception {
-                                Thread.sleep(checkpointInterval / 5);
-
                                 if (failCount < failAt) {
-                                    values.offer(value);
+                                    values.get(topic).offer(value);
                                 } else {
                                     Thread.sleep(100); // Brief wait for Flink to store checkpoint
                                     throw new Exception("Trigger checkpoint fail");
@@ -593,12 +592,13 @@ public class AMPSFlinkJobTest {
                             }
                         });
 
+                    LinkedBlockingQueue<String> queue = registerQueue(topic);
                     jc = env.executeAsync(topic);
 
                     Set<String> messages = new HashSet<>();
                     List<String> allMessages = new ArrayList<>();
                     while (messages.size() < max && allMessages.size() < max * 2) {
-                        String message = values.take();
+                        String message = queue.take();
 
                         allMessages.add(message);
                         messages.add(message);
@@ -636,25 +636,20 @@ public class AMPSFlinkJobTest {
                         .process(new ProcessFunction<String, String>() {
                             @Override
                             public void processElement(String value, ProcessFunction<String, String>.Context ctx, org.apache.flink.util.Collector<String> output) throws Exception {
-                                values.offer(value);
+                                values.get(topic).offer(value);
                             }
                         });
 
+                    LinkedBlockingQueue<String> queue = registerQueue(topic);
                     env.execute(topic);
 
-                    assertEquals(max, values.size(), "Should have received topN messages");
+                    assertEquals(max, queue.size(), "Should have received topN messages");
                 }
             }
         }
 
         @Nested
         public class SOWJobTest {
-            private static final LinkedBlockingQueue<String> values = new LinkedBlockingQueue<>(100);
-            
-            @BeforeEach
-            public void resetValues() {
-                values.clear();
-            }
 
             @Test
             @Timeout(value = TestConstants.NORMAL_TIMEOUT, unit = TimeUnit.SECONDS)
@@ -683,16 +678,17 @@ public class AMPSFlinkJobTest {
                         .process(new ProcessFunction<String, String>() {
                             @Override
                             public void processElement(String value, ProcessFunction<String, String>.Context ctx, org.apache.flink.util.Collector<String> output) throws Exception {
-                                values.offer(value);
+                                values.get(topic).offer(value);
                             }
                         });
 
+                    LinkedBlockingQueue<String> queue = registerQueue(topic);
                     env.execute(topic);
 
-                    assertTrue(max <= values.size(), "Should be at least max records");
+                    assertTrue(max <= queue.size(), "Should be at least max records");
 
-                    while (values.peek() != null) {
-                        assertFalse(values.poll().isBlank(), "Should not be any blank messages");
+                    while (queue.peek() != null) {
+                        assertFalse(queue.poll().isBlank(), "Should not be any blank messages");
                     }
                 }
             }
@@ -726,16 +722,17 @@ public class AMPSFlinkJobTest {
                         .process(new ProcessFunction<String, String>() {
                             @Override
                             public void processElement(String value, ProcessFunction<String, String>.Context ctx, org.apache.flink.util.Collector<String> output) throws Exception {
-                                values.offer(value);
+                                values.get(topic).offer(value);
                             }
                         });
 
+                    LinkedBlockingQueue<String> queue = registerQueue(topic);
                     env.execute(topic);
 
-                    assertEquals(topN, values.size(), "Should be exactly top n records");
+                    assertEquals(topN, queue.size(), "Should be exactly top n records");
 
-                    while (values.peek() != null) {
-                        assertFalse(values.poll().isBlank(), "Should not be any blank messages");
+                    while (queue.peek() != null) {
+                        assertFalse(queue.poll().isBlank(), "Should not be any blank messages");
                     }
                 }
             }
@@ -787,17 +784,18 @@ public class AMPSFlinkJobTest {
                                 // in the queue since that will prove that sowAndSubscribe
                                 // properly subscribes.
                                 if (localReceived < messagesToReceive) {
-                                    values.offer(value);
+                                    values.get(topic).offer(value);
                                     localReceived++;
                                 }
                             }
                         });
 
+                    LinkedBlockingQueue<String> queue = registerQueue(topic);
                     jc = env.executeAsync(topic);
 
                     List<String> messages = new ArrayList<>();
                     while (messages.size() < messagesToReceive) {
-                        messages.add(values.take());
+                        messages.add(queue.take());
                     }
                     assertEquals(messagesToReceive, messages.size(), "Should have received intended messages");
 
@@ -814,19 +812,13 @@ public class AMPSFlinkJobTest {
 
         @Nested
         public class ParallelismJobTest {
-            private static final LinkedBlockingQueue<String> values = new LinkedBlockingQueue<>(100);
-            private static final LinkedBlockingQueue<String> values2 = new LinkedBlockingQueue<>(100);
-            
-            @BeforeEach
-            public void resetValues() {
-                values.clear();
-                values2.clear();
-            }
 
             @Test
             @Timeout(value = TestConstants.NORMAL_TIMEOUT, unit = TimeUnit.SECONDS)
             public void testParallelismJob() throws Exception {
                 final String topic = PREFIX + "ParallelismJob";
+                final String evenKey = topic + "-even";
+                final String oddKey = topic + "-odd";
 
                 final int max = 10;
 
@@ -854,17 +846,19 @@ public class AMPSFlinkJobTest {
                             @Override
                             public void processElement(AMPSPojo value, ProcessFunction<AMPSPojo, String>.Context ctx, org.apache.flink.util.Collector<String> output) throws Exception {
                                 if (value.id % 2 == 0) {
-                                    values.offer(Long.toString(value.id));
+                                    values.get(evenKey).offer(Long.toString(value.id));
                                 } else {
-                                    values2.offer(Long.toString(value.id));
+                                    values.get(oddKey).offer(Long.toString(value.id));
                                 }
                             }
                         });
 
+                    LinkedBlockingQueue<String> evenValues = registerQueue(evenKey);
+                    LinkedBlockingQueue<String> oddValues = registerQueue(oddKey);
                     env.execute(topic);
 
-                    assertEquals(max, values.size() + values2.size(), "All intended messages should have arrived");
-                    assertTrue(values.size() == values2.size(), "Both splits should have received an equal amount of messages");
+                    assertEquals(max, evenValues.size() + oddValues.size(), "All intended messages should have arrived");
+                    assertTrue(evenValues.size() == oddValues.size(), "Both splits should have received an equal amount of messages");
                 }
             }
             
@@ -872,6 +866,8 @@ public class AMPSFlinkJobTest {
             @Timeout(value = TestConstants.NORMAL_TIMEOUT, unit = TimeUnit.SECONDS)
             public void testParallelismCheckpointingJob() throws Exception {
                 final String topic = PREFIX + "ParallelismCheckpointingJob";
+                final String evenKey = topic + "-even";
+                final String oddKey = topic + "-odd";
 
                 final String data = getData();
                 final int max = 10;
@@ -912,10 +908,10 @@ public class AMPSFlinkJobTest {
                             public void processElement(AMPSPojo value, ProcessFunction<AMPSPojo, String>.Context ctx, org.apache.flink.util.Collector<String> output) throws Exception {
                                 if (failCount < failAt) {
                                     if (value.id % 2 == 0) {
-                                        values.offer(Long.toString(value.id));
+                                        values.get(evenKey).offer(Long.toString(value.id));
                                         failCount++;
                                     } else {
-                                        values2.offer(Long.toString(value.id));
+                                        values.get(oddKey).offer(Long.toString(value.id));
                                         failCount++;
                                     }
                                 } else {
@@ -925,6 +921,8 @@ public class AMPSFlinkJobTest {
                             }
                         });
 
+                    LinkedBlockingQueue<String> evenValues = registerQueue(evenKey);
+                    LinkedBlockingQueue<String> oddValues = registerQueue(oddKey);
                     jc = env.executeAsync(topic);
 
                     Set<String> messages = new HashSet<>();
@@ -932,12 +930,12 @@ public class AMPSFlinkJobTest {
                     List<String> allMessages = new ArrayList<>();
 
                     while (messages.size() + messages2.size() < max && allMessages.size() < max * 2) {
-                        String message = values.take();
+                        String message = evenValues.take();
 
                         allMessages.add(message);
                         messages.add(message);
 
-                        message = values2.take();
+                        message = oddValues.take();
 
                         allMessages.add(message);
                         messages2.add(message);
@@ -984,33 +982,29 @@ public class AMPSFlinkJobTest {
                             @Override
                             public void processElement(AMPSPojo value, ProcessFunction<AMPSPojo, String>.Context ctx, org.apache.flink.util.Collector<String> output) throws Exception {
                                 if (value.data.equals(topic1)) {
-                                    values.offer(value.data);
+                                    values.get(topic1).offer(value.data);
                                 } else if (value.data.equals(topic2)) {
-                                    values2.offer(value.data);
+                                    values.get(topic2).offer(value.data);
                                 } else {
                                     throw new RuntimeException("Received unexpected data '" + value.data + "'");
                                 }
                             }
                         });
 
+                    LinkedBlockingQueue<String> topic1Values = registerQueue(topic1);
+                    LinkedBlockingQueue<String> topic2Values = registerQueue(topic2);
                     env.execute(topic1);
 
-                    assertEquals(max, values.size() + values2.size(), "All intended messages should have arrived");
-                    assertTrue(values.size() == values2.size(), "Both splits should have received an equal amount of messages");
-                    assertEquals(topic1, values.peek(), "Topic 1 should have intended data");
-                    assertEquals(topic2, values2.peek(), "Topic 2 should have intended data");
+                    assertEquals(max, topic1Values.size() + topic2Values.size(), "All intended messages should have arrived");
+                    assertTrue(topic1Values.size() == topic2Values.size(), "Both splits should have received an equal amount of messages");
+                    assertEquals(topic1, topic1Values.peek(), "Topic 1 should have intended data");
+                    assertEquals(topic2, topic2Values.peek(), "Topic 2 should have intended data");
                 }
             }
         }
 
         @Nested
         public class QueueJobTest {
-            private static final LinkedBlockingQueue<String> values = new LinkedBlockingQueue<>(100);
-            
-            @BeforeEach
-            public void resetValues() {
-                values.clear();
-            }
 
             @Test
             @Timeout(value = TestConstants.NORMAL_TIMEOUT, unit = TimeUnit.SECONDS)
@@ -1045,16 +1039,17 @@ public class AMPSFlinkJobTest {
                         .process(new ProcessFunction<String, String>() {
                             @Override
                             public void processElement(String value, ProcessFunction<String, String>.Context ctx, org.apache.flink.util.Collector<String> output) {
-                                values.offer(value);
+                                values.get(topicSubscriber).offer(value);
                             }
                         });
 
+                    LinkedBlockingQueue<String> queue = registerQueue(topicSubscriber);
                     jc = env.executeAsync(topicSubscriber);
 
                     List<String> messages = new ArrayList<>();
                     String message = "";
                     while (messages.size() < max && message != null) {
-                        message = values.poll(waitForMessageInQueueTime, TimeUnit.MILLISECONDS);
+                        message = queue.poll(waitForMessageInQueueTime, TimeUnit.MILLISECONDS);
 
                         if (message != null) {
                             messages.add(message);
@@ -1098,16 +1093,17 @@ public class AMPSFlinkJobTest {
                         .process(new ProcessFunction<String, String>() {
                             @Override
                             public void processElement(String value, ProcessFunction<String, String>.Context ctx, org.apache.flink.util.Collector<String> output) {
-                                values.offer(value);
+                                values.get(topicSubscriber).offer(value);
                             }
                         });
 
+                    LinkedBlockingQueue<String> queue = registerQueue(topicSubscriber);
                     jc = env.executeAsync(topicSubscriber);
 
                     List<String> messages = new ArrayList<>();
                     String message = "";
                     while (messages.size() < max && message != null) {
-                        message = values.poll(waitForMessageInQueueTime, TimeUnit.MILLISECONDS);
+                        message = queue.poll(waitForMessageInQueueTime, TimeUnit.MILLISECONDS);
 
                         if (message != null) {
                             messages.add(message);

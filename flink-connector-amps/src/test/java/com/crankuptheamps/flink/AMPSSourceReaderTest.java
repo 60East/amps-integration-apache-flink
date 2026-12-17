@@ -36,17 +36,22 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 
+import com.crankuptheamps.client.BookmarkStore;
 import com.crankuptheamps.client.Client;
 import com.crankuptheamps.client.Command;
 import com.crankuptheamps.client.CommandId;
 import com.crankuptheamps.client.DefaultServerChooser;
 import com.crankuptheamps.client.FixedDelayStrategy;
 import com.crankuptheamps.client.HAClient;
+import com.crankuptheamps.client.MemoryBookmarkStore;
 import com.crankuptheamps.client.Message;
 import com.crankuptheamps.client.MessageHandler;
+import com.crankuptheamps.client.exception.AMPSException;
 import com.crankuptheamps.client.exception.ConnectionException;
 import com.crankuptheamps.client.exception.ConnectionRefusedException;
+import com.crankuptheamps.client.fields.BookmarkField;
 import com.crankuptheamps.client.fields.CommandField;
+import com.crankuptheamps.client.fields.Field;
 import com.crankuptheamps.flink.source.AMPSSource;
 import com.crankuptheamps.flink.source.metrics.SourceMetrics;
 import com.crankuptheamps.flink.source.reader.AMPSRecordEmitter;
@@ -193,7 +198,7 @@ public class AMPSSourceReaderTest {
             }
             
             @Test
-            @Timeout(value = TestConstants.SHORT_TIMEOUT, unit = TimeUnit.SECONDS)
+            @Timeout(value = TestConstants.NORMAL_TIMEOUT, unit = TimeUnit.SECONDS)
             public void testPollNextWithSleep() throws Exception {
                 String topic = "testPollNextWithSleep";
 
@@ -213,22 +218,32 @@ public class AMPSSourceReaderTest {
                     .build();
 
                 try (Client pub = new Client(topic + "-pub");
-                        SourceReader<String, AMPSSplit> reader = source.createReader(new AMPSSourceReaderContext());) {
-                    reader.start();
-                    reader.addSplits(splits);
-            
+                        AMPSSourceReader<String> reader = (AMPSSourceReader<String>) source.createReader(new AMPSSourceReaderContext())) {
                     pub.connect(TestConstants.URI);
                     pub.logon();
+                    reader.start();
+
+                    // A fresh reader assigns subscription ID 0 to its first split.
+                    CompletableFuture<Integer> subscriptionStatus = new CompletableFuture<>();
+                    reader.getClient().setGlobalCommandTypeMessageHandler(Client.GlobalCommandTypeHandlers.Ack, message -> {
+                        if (message.getAckType() == Message.AckType.Processed && "0".equals(message.getSubId())) {
+                            subscriptionStatus.complete(message.getStatus());
+                        }
+                    });
+                    reader.addSplits(splits);
+                    assertEquals(Message.Status.Success, subscriptionStatus.get(TestConstants.SHORT_TIMEOUT, TimeUnit.SECONDS),
+                        "AMPS should have processed the subscription before publishing");
 
                     long before = System.nanoTime();
                     pub.publish(topic, "1");
                     waitForSpecifiedInput(reader, output, 1);
-                    long after = System.nanoTime() - before;
+                    long elapsed = System.nanoTime() - before;
 
-                    assertEquals(1, output.getRecords().size(), "Should have one record");
+                    assertEquals(List.of("1"), output.getRecords(), "Should have received the published record");
                     // Allow the duration to be somewhat off
-                    assertTrue(after >= TimeUnit.MILLISECONDS.toNanos(sleepDuration) * 0.7,
-                        "Should have slept a short duration");
+                    assertTrue(elapsed >= TimeUnit.MILLISECONDS.toNanos(sleepDuration) * 0.7,
+                        () -> "Expected a " + sleepDuration + " ms sleep, received the record after "
+                            + TimeUnit.NANOSECONDS.toMillis(elapsed) + " ms");
                 }
             }
 
@@ -2399,29 +2414,47 @@ public class AMPSSourceReaderTest {
     public class CheckpointSubsumption {
         
         @Test
-        @Timeout(value = TestConstants.SHORT_TIMEOUT, unit = TimeUnit.SECONDS)
+        @Timeout(value = TestConstants.NORMAL_TIMEOUT, unit = TimeUnit.SECONDS)
         public void testBookmarkSubscriptionSubsumesCheckpoints() throws Exception {
             String topic = "testBookmarkSubscriptionSubsumesCheckpoints";
             
             List<AMPSSplit> splits = new ArrayList<>();
             splits.add(new AMPSSplit(topic));
             
-            AMPSReaderOutput<String> output = new AMPSReaderOutput<>();
+            AMPSReaderOutput<AMPSMessage> output = new AMPSReaderOutput<>();
             
             String data = getData();
 
-            AMPSSource<String> source = AMPSSource.<String>builder()
+            LinkedBlockingQueue<String> persistedBookmarks = new LinkedBlockingQueue<>(5);
+
+            AMPSSource<AMPSMessage> source = AMPSSource.<AMPSMessage>builder()
                 .setUri(TestConstants.URI)
                 .setTopic(topic)
                 .setClientName(topic)
                 .setBookmark("0")
+                .setBookmarkStoreFunction(
+                    (clientName) -> {
+                        try {
+                            return new MemoryBookmarkStore() {
+                                @Override
+                                public void persisted(Field subId, BookmarkField bookmark) throws AMPSException {
+                                    super.persisted(subId, bookmark);
+                                    persistedBookmarks.add(bookmark.toString().split("\\|")[1]);
+                                }
+                            };
+                        } catch (Exception e) {
+                            throw new RuntimeException(e);
+                        }
+                    }
+                )
                 .setContentFilter("/data = '" + data + "'")
-                .setDeserializationSchema(TestConstants.getStringSchema())
+                .setDeserializationSchema(new MessageDeserializationSchema())
                 .setDeliveryGuarantee(DeliveryGuarantee.AT_LEAST_ONCE)
+                .setHeaderKeys(Set.of(AMPSSourceHeaderKeys.BOOKMARK))
                 .build();
             
             try (Client pub = new Client(topic + "-pub");
-                    AMPSSourceReader<String> reader = (AMPSSourceReader<String>) source.createReader(new AMPSSourceReaderContext());) {
+                    AMPSSourceReader<AMPSMessage> reader = (AMPSSourceReader<AMPSMessage>) source.createReader(new AMPSSourceReaderContext());) {
                 pub.connect(TestConstants.URI);
                 pub.logon();
 
@@ -2432,26 +2465,63 @@ public class AMPSSourceReaderTest {
 
                 reader.start();
                 reader.addSplits(splits);
-                
-                AMPSRecordEmitter<String> emitter = reader.getRecordEmitter();
+
+                AMPSRecordEmitter<AMPSMessage> emitter = reader.getRecordEmitter();
+                BookmarkStore bs = reader.getClient().getBookmarkStore();
 
                 // Simulate checkpoint ID 1, which is not snapshotted/discarded explicitly by the reader
                 waitForSpecifiedInput(reader, output, 1);
+                AMPSMessage message1 = output.getRecords().get(0);
                 emitter.snapshotPendingMessages(1);
 
-                // Simulate checkpoint ID 2, which should have subsumed checkpoint ID 1
+                // Emit message 2, which will be snapshotted after we confirm the persisted ack
                 waitForSpecifiedInput(reader, output, 1);
+                AMPSMessage message2 = output.getRecords().get(1);
+
+                // Wait for the persisted ack to pass the sequence number in message 2
+                long message2SeqNo = Long.parseLong(message2.getBookmark().split("\\|")[1]);
+                long latestPersistedSeqNo = 0;
+                while (true) {
+                    if (latestPersistedSeqNo >= message2SeqNo) break;
+                    String persistedBookmark = persistedBookmarks.poll(1_000, TimeUnit.MILLISECONDS);
+                    assertNotNull(persistedBookmark,
+                        "Should have received a persisted ack");
+                    latestPersistedSeqNo = Long.parseLong(persistedBookmark);
+                }
+
+                // Simulate checkpoint ID 2, which should have subsumed checkpoint ID 1
                 List<AMPSSplit> checkpoint2 = reader.snapshotState(2);
                 reader.notifyCheckpointComplete(2);
 
-                // Simulate checkpoint ID 3, which should have a different bookmark from checkpoint ID 2
+                assertTrue(emitter.getPendingMessagesByCheckpoint().isEmpty(),
+                    "Should have removed all entries to avoid stale messages being kept in memory");
+                assertTrue(bs.getOldestBookmarkSeq(message1.getSubIdRaw()) == -1
+                    || bs.getOldestBookmarkSeq(message1.getSubIdRaw()) > message2.getBookmarkSeqNo(),
+                    "Should have discarded messages in the completed checkpoints");
+
+                // Emit message 3, which will be snapshotted after we confirm the persisted ack
                 waitForSpecifiedInput(reader, output, 1);
+                AMPSMessage message3 = output.getRecords().get(2);
+
+                // Wait for the persisted ack to pass the sequence number in message 2
+                long message3SeqNo = Long.parseLong(message3.getBookmark().split("\\|")[1]);
+                while (true) {
+                    if (latestPersistedSeqNo >= message3SeqNo) break;
+                    String persistedBookmark = persistedBookmarks.poll(1_000, TimeUnit.MILLISECONDS);
+                    assertNotNull(persistedBookmark,
+                        "Should have received a persisted ack");
+                    latestPersistedSeqNo = Long.parseLong(persistedBookmark);
+                }
+
+                // Simulate checkpoint ID 3, which should have a different bookmark from checkpoint ID 2
                 List<AMPSSplit> checkpoint3 = reader.snapshotState(3);
                 reader.notifyCheckpointComplete(3);
 
                 assertEquals(checkpoint2.size(), checkpoint3.size(), "Should have same amount of splits");
-                assertNotEquals(checkpoint2.get(0).getBookmark(), checkpoint3.get(0).getBookmark(),
-                    "Should not have same bookmark as first checkpoint should have been subsumed");
+                assertEquals(message2.getBookmark(), checkpoint2.get(0).getBookmark(),
+                    "Checkpoint 2 should have correct bookmark");
+                assertEquals(message3.getBookmark(), checkpoint3.get(0).getBookmark(),
+                    "Checkpoint 3 should have correct bookmark");
                 assertTrue(emitter.getPendingMessagesByCheckpoint().isEmpty(),
                     "Should have removed all entries to avoid stale messages being kept in memory");
             }
