@@ -63,7 +63,7 @@ To create the SSL resources necessary for the tests, do the following:
 4. **Run the tests**
 
     ```
-    mvn clean test -DskipTests=false
+    mvn clean test
     ```
 
 Test results will be printed in the console. They can also be found in the directory `flink-connector-amps/target/surefire-reports/`.

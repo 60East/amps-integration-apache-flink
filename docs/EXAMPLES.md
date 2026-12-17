@@ -135,7 +135,7 @@ There are several examples that can be found in the `flink-connector-amps-exampl
     - If the desired class is `VolumeExample.java`, use `-DmainClass=VolumeExample`
         
         ```
-        mvn clean package -DmainClass=VolumeExample
+        mvn clean package -DskipTests -DmainClass=VolumeExample
         ```
     - The JAR should be `flink-connector-amps-examples/target/flink-connector-amps-examples-{connector_version}.jar`
 
