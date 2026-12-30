@@ -2518,8 +2518,8 @@ public class AMPSSourceReaderTest {
                 reader.notifyCheckpointComplete(3);
 
                 assertEquals(checkpoint2.size(), checkpoint3.size(), "Should have same amount of splits");
-                assertEquals(message2.getBookmark(), checkpoint2.get(0).getBookmark(),
-                    "Checkpoint 2 should have correct bookmark");
+                assertEquals("[" + message3.getBookmark() + ":40000301T000000Z)", checkpoint2.get(0).getBookmark(),
+                    "Checkpoint 2 should start inclusively at message 3");
                 assertEquals(message3.getBookmark(), checkpoint3.get(0).getBookmark(),
                     "Checkpoint 3 should have correct bookmark");
                 assertTrue(emitter.getPendingMessagesByCheckpoint().isEmpty(),
